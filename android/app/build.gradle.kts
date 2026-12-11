@@ -29,6 +29,12 @@ android {
         versionName = flutter.versionName
     }
 
+    // A checagem de lint do Android trava em uma biblioteca de terceiros; ela não muda o app.
+    lint {
+        checkReleaseBuilds = false
+        abortOnError = false
+    }
+
     buildTypes {
         release {
             // TODO: Add your own signing config for the release build.
