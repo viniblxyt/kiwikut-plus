@@ -1,0 +1,174 @@
+name: Gerar APK e IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  FLUTTER_VERSION: "3.50.3"
+  APP_VERSION: "1.0.${{ github.run_number }}"
+
+jobs:
+  android:
+    name: Android (APK)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Arquivos padrão do Flutter, fontes e ícones
+        run: |
+          flutter create --platforms=android,ios --org com.kiwikut --project-name kiwikut_plus . 2>&1 | tee -a build.log
+          rm -f test/widget_test.dart
+          bash tool/prepare_assets.sh 2>&1 | tee -a build.log
+
+      - name: Dependências
+        run: flutter pub get 2>&1 | tee -a build.log
+
+      - name: Análise do código
+        run: flutter analyze --no-fatal-infos 2>&1 | tee -a build.log
+
+      - name: APK universal
+        run: flutter build apk --release --build-name "$APP_VERSION" --build-number "${{ github.run_number }}" 2>&1 | tee -a build.log
+
+      - name: APK por processador
+        run: flutter build apk --release --split-per-abi --build-name "$APP_VERSION" --build-number "${{ github.run_number }}" 2>&1 | tee -a build.log
+
+      - name: Organizar arquivos
+        run: |
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-release.apk "dist/KiwiKut-plus-$APP_VERSION.apk"
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "dist/KiwiKut-plus-$APP_VERSION-arm64.apk"
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: dist/*.apk
+
+      - name: Guardar registro da falha
+        if: failure()
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tmp=$(mktemp -d)
+          tail -n 4000 build.log > "$tmp/android.log" 2>/dev/null || echo "sem registro" > "$tmp/android.log"
+          cd "$tmp"
+          git init -q && git checkout -q -b logs
+          git -c user.name=ci -c user.email=ci@users.noreply.github.com add . 
+          git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -qm "Registro Android ${{ github.run_number }}"
+          git push -qf "https://x-access-token:${TOKEN}@github.com/${{ github.repository }}.git" logs:ci-logs-android
+
+  ios:
+    name: iPhone (IPA sem assinatura)
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Arquivos padrão do Flutter, fontes e ícones
+        run: |
+          flutter create --platforms=android,ios --org com.kiwikut --project-name kiwikut_plus . 2>&1 | tee -a build.log
+          rm -f test/widget_test.dart
+          bash tool/prepare_assets.sh 2>&1 | tee -a build.log
+
+      - name: Dependências
+        run: flutter pub get 2>&1 | tee -a build.log
+
+      - name: Compilar para iPhone
+        run: flutter build ios --release --no-codesign --build-name "$APP_VERSION" --build-number "${{ github.run_number }}" 2>&1 | tee -a build.log
+
+      - name: Montar IPA
+        run: |
+          mkdir -p dist/Payload
+          cp -R build/ios/iphoneos/Runner.app dist/Payload/
+          cd dist
+          zip -qry "KiwiKut-plus-$APP_VERSION-sem-assinatura.ipa" Payload
+          rm -rf Payload
+          ls -la
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios
+          path: dist/*.ipa
+
+      - name: Guardar registro da falha
+        if: failure()
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tmp=$(mktemp -d)
+          tail -n 4000 build.log > "$tmp/ios.log" 2>/dev/null || echo "sem registro" > "$tmp/ios.log"
+          cd "$tmp"
+          git init -q && git checkout -q -b logs
+          git -c user.name=ci -c user.email=ci@users.noreply.github.com add .
+          git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -qm "Registro iOS ${{ github.run_number }}"
+          git push -qf "https://x-access-token:${TOKEN}@github.com/${{ github.repository }}.git" logs:ci-logs-ios
+
+  release:
+    name: Publicar versão
+    needs: [android, ios]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        if: needs.android.result == 'success'
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        if: needs.android.result == 'success'
+        with:
+          tag_name: v${{ env.APP_VERSION }}
+          name: KiwiKut+ ${{ env.APP_VERSION }}
+          target_commitish: ${{ github.sha }}
+          make_latest: true
+          files: dist/*
+          body: |
+            ## KiwiKut+ ${{ env.APP_VERSION }}
+
+            **Android:** baixe `KiwiKut-plus-${{ env.APP_VERSION }}.apk` (funciona em qualquer celular Android 7 ou mais novo). O arquivo `-arm64` é menor e serve para a maioria dos celulares atuais.
+
+            **iPhone:** o arquivo `.ipa` vem sem assinatura. Para instalar, assine com uma conta de desenvolvedor Apple ou use um app de sideload como AltStore ou Sideloadly.
+
+      - name: Registrar resultado
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tmp=$(mktemp -d)
+          cd "$tmp"
+          printf 'run=%s\nandroid=%s\nios=%s\nsha=%s\n' "${{ github.run_number }}" "${{ needs.android.result }}" "${{ needs.ios.result }}" "${{ github.sha }}" > status.txt
+          git init -q && git checkout -q -b s
+          git -c user.name=ci -c user.email=ci@users.noreply.github.com add .
+          git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -qm "Resultado ${{ github.run_number }}"
+          git push -qf "https://x-access-token:${TOKEN}@github.com/${{ github.repository }}.git" s:ci-status
